@@ -1,0 +1,92 @@
+name: iOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Contract, localizations, SlyyCore, then the app for the iOS Simulator.
+  # GitHub-hosted macOS runners are free for public repositories.
+  app:
+    name: App (macOS, Xcode)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: RACP models match the contract
+        run: node scripts/gen-racp-swift.mjs --check
+
+      - name: Localizations are complete
+        run: node scripts/check-strings.mjs
+
+      - name: SlyyCore tests (macOS)
+        working-directory: ios/SlyyCore
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build app for the iOS Simulator
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project Slyy.xcodeproj \
+            -scheme Slyy \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+
+      - name: SlyyCore tests on an iOS Simulator
+        working-directory: ios
+        run: |
+          udid=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid // empty')
+          if [ -z "$udid" ]; then
+            echo "::error::no available iPhone simulator on this runner"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using simulator $udid"
+          xcodebuild test \
+            -project Slyy.xcodeproj \
+            -scheme Slyy \
+            -destination "id=$udid" \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+
+  # The protocol core has no UI, so it also builds and tests on Linux.
+  core-linux:
+    name: SlyyCore (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.4
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: SlyyCore tests
+        working-directory: ios/SlyyCore
+        run: swift test
